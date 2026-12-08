@@ -6,6 +6,7 @@ import com.github.dockerjava.api.async.ResultCallback;
 import com.github.dockerjava.api.command.*;
 import com.github.dockerjava.api.exception.NotModifiedException;
 import com.github.dockerjava.api.model.*;
+import com.github.dockerjava.core.command.LogContainerResultCallback;
 import com.lgg.yunpancodesandbox.common.ErrorCode;
 import com.lgg.yunpancodesandbox.docker.DockerCmdResultCallback;
 import com.lgg.yunpancodesandbox.docker.DockerFlagManager;
@@ -59,6 +60,7 @@ public class DockerUtils {
             }
             @Override
             public void onError(Throwable throwable) {
+                log.warn("读取容器内存统计失败，containerId={}, reason={}", containerId, throwable.getMessage());
                 latch.countDown();
             }
 
@@ -170,17 +172,23 @@ public class DockerUtils {
                 .withShowAll(true) // false：只看running
                 .withNameFilter(Collections.singletonList(imageWithTag))
                 .exec();
-        return list.isEmpty() ? null : list.get(0);
+        String expectedName = "/" + imageWithTag;
+        return list.stream()
+                .filter(container -> container.getNames() != null
+                        && Arrays.stream(container.getNames()).anyMatch(expectedName::equals))
+                .findFirst()
+                .orElse(null);
     }
 
     /** 创建受限容器：限制内存和 CPU、关闭网络。 */
-    public static String createContainer(DockerClient dockerClient,String imageName, String userCodeParentPath,
+    public static synchronized String createContainer(DockerClient dockerClient,String imageName, String userCodeParentPath,
                                          String globalDockerCodeDirName ,Boolean isCompile) {
          Map<String, String>  logOpts = new HashMap<>();
         logOpts.put("max-size", "2m");
         logOpts.put("max-file", "1");
         LogConfig logConfig = new LogConfig(LogConfig.LoggingType.JSON_FILE, logOpts);
         HostConfig hostConfig = new HostConfig()
+                .withRestartPolicy(RestartPolicy.onFailureRestart(3))
                 .withMemory(100 * 1000 * 1000L)
                 .withMemorySwap(100 * 1000 * 1000L)
                 .withCapDrop(Capability.ALL)
@@ -200,30 +208,72 @@ public class DockerUtils {
                 .withAttachStderr(true);
 
         if (isCompile){
-            cmd.withCmd("sleep", "864000");
+            // 覆盖镜像自带的 ENTRYPOINT，确保 sleep 真正作为容器主进程运行。
+            cmd.withEntrypoint("sh", "-c").withCmd("sleep 864000");
             String containerName=LANGUAGE_CONTAINER_COMPILE_SUFFIX+ LanguageEnum.getLanguageByImageName(imageName);
             cmd.withName(containerName);
             Container container = findRunningContainerIdByAncestor(dockerClient, containerName);
-            if (container == null){
-                CreateContainerResponse exec = cmd.exec();
-                dockerClient.startContainerCmd(exec.getId()).exec();
-                return exec.getId();
-            }
-
-
-            if (container.getState().equals(DOCKER_STATE_RUNNING)) {
+            String existingImage = container == null ? null : dockerClient.inspectContainerCmd(container.getId())
+                    .exec().getConfig().getImage();
+            if (container != null
+                    && DOCKER_STATE_RUNNING.equalsIgnoreCase(container.getState())
+                    && imageName.equals(existingImage)) {
                 return container.getId();
             }
-            dockerClient.startContainerCmd(container.getId()).exec();
-            return container.getId();
+            // 停止态或旧镜像创建的容器都按当前镜像配置重新创建。
+            if (container != null) {
+                dockerClient.removeContainerCmd(container.getId()).withForce(true).exec();
+            }
+            CreateContainerResponse response = cmd.exec();
+            dockerClient.startContainerCmd(response.getId()).exec();
+            return response.getId();
         }
 
-        cmd.withAttachStdout(true).withCmd("sh", "-c", "sleep 30000");
+        // exec 中运行用户程序；容器保持存活且不受镜像 ENTRYPOINT 影响。
+        cmd.withAttachStdout(true).withEntrypoint("sh", "-c").withCmd("sleep 30000");
         CreateContainerResponse response = cmd.exec();
         dockerClient.startContainerCmd(response.getId()).exec();
         return response.getId();
     }
-
+//
+//    /** 容器启动命令成功返回后，再通过 inspect 确认主进程仍在运行。 */
+//    private static void ensureContainerRunning(DockerClient dockerClient, String containerId) {
+//        com.github.dockerjava.api.command.InspectContainerResponse response =
+//                dockerClient.inspectContainerCmd(containerId).exec();
+//        com.github.dockerjava.api.command.InspectContainerResponse.ContainerState state = response.getState();
+//        if (state == null || !Boolean.TRUE.equals(state.getRunning())) {
+//            String status = state == null ? "unknown" : state.getStatus();
+//            String error = state == null ? "" : state.getError();
+//            String logs = getContainerLogs(dockerClient, containerId);
+//            String message = String.format("Docker 容器启动后立即退出，containerId=%s, status=%s, exitCode=%s, oomKilled=%s, error=%s, path=%s, args=%s, logs=%s",
+//                    containerId, status, state == null ? null : state.getExitCode(),
+//                    state == null ? null : state.getOOMKilled(), error,
+//                    response.getPath(), Arrays.toString(response.getArgs()), logs);
+//            log.error(message);
+//            throw new IllegalStateException(message);
+//        }
+//    }
+//    /** 获取已退出容器的标准输出和错误输出，辅助定位启动失败原因。 */
+//    private static String getContainerLogs(DockerClient dockerClient, String containerId) {
+//        StringBuilder logs = new StringBuilder();
+//        try {
+//            dockerClient.logContainerCmd(containerId)
+//                    .withStdOut(true)
+//                    .withStdErr(true)
+//                    .withFollowStream(false)
+//                    .withTail(100)
+//                    .exec(new LogContainerResultCallback() {
+//                        @Override
+//                        public void onNext(Frame frame) {
+//                            logs.append(new String(frame.getPayload(), StandardCharsets.UTF_8));
+//                            super.onNext(frame);
+//                        }
+//                    }).awaitCompletion(2, TimeUnit.SECONDS);
+//        } catch (Exception e) {
+//            log.warn("读取容器日志失败，containerId={}, reason={}", containerId, e.getMessage());
+//        }
+//        return logs.toString().replaceAll("[\\r\\n]+$", "");
+//    }
     /** 无论程序成功、失败还是超时，都必须清理容器。 */
     public static void closeContainer(DockerClient dockerClient, String containerId) {
         if (containerId == null) {

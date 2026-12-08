@@ -7,7 +7,7 @@ import org.apache.commons.lang3.StringUtils;
 public enum LanguageEnum {
     JAVA(
             "java",
-            "openjdk:8-alpine",
+            "eclipse-temurin:8-jdk-alpine",
             ".java",
             "javac -encoding UTF-8 %1$s",
             "java -cp %2$s %3$s"

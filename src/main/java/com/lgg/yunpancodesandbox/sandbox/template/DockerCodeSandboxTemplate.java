@@ -141,7 +141,7 @@ public abstract class DockerCodeSandboxTemplate implements CodeSandbox {
             return DockerUtils.executeDockerCmd(dockerClient,compileCmd.split("\\s+"), containerId,properties,null);
         } catch (Exception e) {
             throw new BusinessException(ErrorCode.SYSTEM_ERROR,
-                    SandboxExceptionMsgEnum.COMPILE_ERROR.getMessage());
+                    SandboxExceptionMsgEnum.COMPILE_ERROR.getMessage() + ": " + e.getMessage());
         }
     }
 
